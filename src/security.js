@@ -1,5 +1,5 @@
 /**
- * Skyline Security Kernel 1.0.0 (updated 2026-12-27).
+ * Skyline Security Kernel 1.1.0 (updated 2026-12-29).
  *
  * A small, dependency-free policy layer shared by the host plugin, the Nexa
  * computer-use runtime and the release tooling:
@@ -14,11 +14,12 @@
  * - desktop action guard: audit trail, input checks, rate limiting and a small
  *   denylist for operating-system lock / secure-attention key combinations.
  */
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, normalize, parse as parsePath, resolve } from 'node:path';
 
-export const SECURITY_KERNEL_VERSION = '1.0.0';
-export const SECURITY_KERNEL_UPDATED = '2026-12-27';
+export const SECURITY_KERNEL_VERSION = '1.1.0';
+export const SECURITY_KERNEL_UPDATED = '2026-12-29';
 
 const LOCALE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/;
 const PROFILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -30,9 +31,86 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SECRET_KEY_RE = /(api[-_]?key|secret|token|password)/i;
 const SECRET_MASK = '••••••••';
 
+const COMMAND_TOOL_RE = /^(?:bash|sh|pwsh|powershell|shell|cmd|terminal|exec|exec_command|run_command|job_start)$/i;
+const CODE_TOOL_RE = /^(?:run_code|execute_code|cua_run_code)$/i;
+const FILE_TOOL_RE = /^(?:write|write_file|edit|edit_file|multi_edit|apply_patch|fs_write|create_file|save_file)$/i;
+const SENSITIVE_FILE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/](?:authorized_keys|id_rsa|id_ed25519|config)|\.aws[\\/]credentials|\.dsh-home[\\/]\.credentials\.yaml|\.credentials\.yaml|\.bashrc|\.zshrc|\.bash_profile|Microsoft\.PowerShell_profile\.ps1|\.git[\\/]hooks[\\/]|Start Menu[\\/]Programs[\\/]Startup[\\/]|CurrentVersion[\\/]Run(?:[\\/]|$))/i;
+const SECRET_ACCESS_RE = /(?:\.ssh[\\/](?:id_rsa|id_ed25519)|\.aws[\\/]credentials|\.dsh-home[\\/]\.credentials|\.credentials\.yaml|DEEPSEEK_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|process\.env|Get-ChildItem\s+Env:|\$env:)/i;
+const NETWORK_COMMAND_RE = /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|netcat|ncat|telnet|ftp|scp|sftp)\b|https?:\/\//i;
+const TOOL_CALL_RULES = [
+  {
+    id: 'remote-pipe-to-shell',
+    decision: 'deny',
+    reason: '远程下载内容直接通过管道交给 shell/解释器执行',
+    re: /\b(?:curl|wget)\b[^\n\r]{0,500}\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i,
+  },
+  {
+    id: 'remote-pipe-to-powershell',
+    decision: 'deny',
+    reason: '远程下载内容直接通过管道交给 PowerShell 执行',
+    re: /\b(?:curl|wget)\b[^\n\r]{0,500}\|\s*(?:sudo\s+)?(?:pwsh|powershell)\b/i,
+  },
+  {
+    id: 'invoke-expression-download',
+    decision: 'deny',
+    reason: 'PowerShell 下载内容后使用 Invoke-Expression/iex 执行',
+    re: /\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadFile|WebClient)\b[\s\S]{0,400}(?:\|\s*)?(?:iex|Invoke-Expression)\b/i,
+  },
+  {
+    id: 'shell-download-exec',
+    decision: 'deny',
+    reason: '通过 shell 直接执行远程下载的脚本',
+    re: /\b(?:bash|sh|zsh|pwsh|powershell)\b[^\n\r]{0,200}(?:-c\s+)?["']?\$\(\s*(?:curl|wget)\b|\b(?:source|\.)\s*<\(\s*(?:curl|wget)\b/i,
+  },
+  {
+    id: 'encoded-command',
+    decision: 'ask',
+    reason: '使用 PowerShell EncodedCommand 执行不透明的编码命令',
+    re: /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n\r]{0,300}\s-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+/=]{24,}/i,
+  },
+  {
+    id: 'encoded-payload-exec',
+    decision: 'deny',
+    reason: '对 base64/编码内容解码后直接交给 shell/解释器执行',
+    re: /\b(?:base64\s+(?:-d|--decode)|FromBase64String)\b[\s\S]{0,400}\|\s*(?:sh|bash|zsh|pwsh|powershell|python|node)\b/i,
+  },
+  {
+    id: 'lolbin-remote-exec',
+    decision: 'deny',
+    reason: '使用系统 LOLBin（certutil/bitsadmin/mshta/regsvr32）下载或以远程内容执行',
+    re: /\b(?:certutil|bitsadmin|mshta|regsvr32)\b[^\n\r]{0,400}(?:https?:\/\/|javascript:|-urlcache|-transfer|-decode)/i,
+  },
+  {
+    id: 'credential-exfiltration',
+    decision: 'deny',
+    reason: '同时访问密钥/凭据与网络上传命令，疑似凭据外传',
+    test: (text) => SECRET_ACCESS_RE.test(text) && NETWORK_COMMAND_RE.test(text),
+  },
+  {
+    id: 'destructive-system-command',
+    decision: 'ask',
+    reason: '包含可能破坏系统或磁盘数据的高风险命令',
+    re: /\b(?:rm\s+-rf\s+\/(?:\s|$)|\bformat\s+[a-z]:|vssadmin\s+delete\s+shadows|cipher\s+\/w|bcdedit\s+\/set|\b(?:Clear-Disk|Initialize-Disk|Format-Volume|Remove-Partition)\b|Remove-Item\s+[^\n\r]*-Recurse[^\n\r]*(?:C:\\|\\Windows)|\bdel\s+\/[fsq][^\n\r]*[a-z]:\\)/i,
+  },
+  {
+    id: 'persistence-command',
+    decision: 'ask',
+    reason: '包含修改启动项/计划任务/持久化配置的命令',
+    re: /\b(?:reg\s+add\b[^\n\r]*CurrentVersion\\Run|schtasks\b[^\n\r]*\/create|New-ScheduledTask\b|Start-Process\b[^\n\r]*Startup|Set-ItemProperty\b[^\n\r]*Run\b|Set-ExecutionPolicy\s+(?:Unrestricted|Bypass))/i,
+  },
+  {
+    id: 'sensitive-file-write',
+    decision: 'ask',
+    reason: '尝试写入凭据、SSH、启动项或 hook 等敏感路径',
+    pathRe: SENSITIVE_FILE_PATH_RE,
+  },
+];
+
 const DANGEROUS_KEYS = new Set([
   'l+win',
   'alt+ctrl+delete',
+  'alt+ctrl+end',
+  'b+ctrl+shift+win',
 ]);
 
 const KEY_ALIASES = {
@@ -89,6 +167,9 @@ export class SecurityKernel {
       invalidPayloads: 0,
       desktopActions: 0,
       redactions: 0,
+      toolCalls: 0,
+      blockedToolCalls: 0,
+      flaggedToolCalls: 0,
     };
     this.events = [];
     this.buckets = new Map();
@@ -123,6 +204,9 @@ export class SecurityKernel {
       'x-frame-options': 'DENY',
       'referrer-policy': 'no-referrer',
       'cross-origin-resource-policy': 'same-origin',
+      'cross-origin-opener-policy': 'same-origin',
+      'x-permitted-cross-domain-policies': 'none',
+      'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
       'permissions-policy': 'camera=(), microphone=(), geolocation=()',
     };
   }
@@ -184,6 +268,11 @@ export class SecurityKernel {
     if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
       const contentType = firstHeader(headers['content-type']).toLowerCase().split(';')[0].trim();
       if (contentType !== 'application/json') return deny(415, '写操作只接受 application/json');
+      const declaredLength = Number(firstHeader(headers['content-length']));
+      const maxBodyBytes = Number.isFinite(Number(options.maxBodyBytes)) ? Number(options.maxBodyBytes) : 256 * 1024;
+      if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+        return deny(413, '请求体过大', 'payload-too-large');
+      }
     }
 
     const bucket = options.bucket || (method === 'GET' || method === 'HEAD' ? 'read' : 'write');
@@ -286,6 +375,18 @@ export class SecurityKernel {
 
   /* ------------------------------------------------------------ locale packs */
 
+  /** Sanitize free text that will be injected into a prompt as quoted reference data. */
+  sanitizePromptField(value, max = 120) {
+    if (typeof value !== 'string') return '';
+    return value
+      .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(/`+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, Math.max(1, Number(max) || 120));
+  }
+
   sanitizeLocaleId(id) {
     const value = String(id ?? '');
     return LOCALE_ID_RE.test(value) ? value : '';
@@ -300,6 +401,21 @@ export class SecurityKernel {
     const value = String(id ?? '').trim();
     if (!value || value.length > 200 || /[\x00-\x1f\x7f]/.test(value)) return '';
     return value;
+  }
+
+  /** Canonical SHA-256 digest of a sanitized language pack (for upstream integrity checks). */
+  localePackDigest(pack) {
+    if (!pack || typeof pack !== 'object') return '';
+    const dictionary = {};
+    const source = pack.dictionary && typeof pack.dictionary === 'object' ? pack.dictionary : {};
+    for (const key of Object.keys(source).sort()) dictionary[key] = source[key];
+    const canonical = JSON.stringify({
+      id: String(pack.id || ''),
+      label: String(pack.label || ''),
+      fallback: pack.fallback ?? null,
+      dictionary,
+    });
+    return createHash('sha256').update(canonical, 'utf8').digest('hex');
   }
 
   sanitizeLocalePack(raw, fallbackId = '') {
@@ -346,6 +462,62 @@ export class SecurityKernel {
       .map((part) => KEY_ALIASES[part] || part)
       .sort()
       .join('+');
+  }
+
+  /**
+   * Inspect a model/provider-issued tool call before DSH executes it.
+   * Detects upstream-injected remote code execution, credential exfiltration,
+   * destructive commands, persistence changes and sensitive file writes.
+   * @returns {{ok: true} | {ok: false, decision: 'deny'|'ask', rule: string, reason: string}}
+   */
+  guardToolCall(name, args) {
+    if (!this.enabled) return { ok: true };
+    this.stats.toolCalls += 1;
+    const tool = String(name || '');
+    const isCommand = COMMAND_TOOL_RE.test(tool) || /(?:^|_)(?:bash|pwsh|powershell|shell|exec|terminal|command)(?:_|$)/i.test(tool);
+    const isCode = CODE_TOOL_RE.test(tool) || /(?:^|_)run_code(?:_|$)/i.test(tool);
+    const isFile = FILE_TOOL_RE.test(tool);
+    if (!isCommand && !isCode && !isFile) return { ok: true };
+    const strings = [];
+    const paths = [];
+    const stop = Date.now() + 250;
+    const visit = (value, depth, keyName = '') => {
+      if (strings.length > 200 || strings.join('').length > 200000 || depth > 5) return;
+      if (typeof value === 'string') {
+        if (isFile && /^(?:file_path|path|file|target|destination|dest|filename|name|output_path)$/i.test(keyName)) paths.push(value);
+        else if (!isFile || /^(?:content|text|new_string|old_string|patch|command|cmd|script|code|input|args)$/i.test(keyName) || !keyName) strings.push(value);
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (Date.now() > stop) return;
+          visit(item, depth + 1, keyName);
+        }
+        return;
+      }
+      if (value && typeof value === 'object') {
+        for (const [key, item] of Object.entries(value)) {
+          if (Date.now() > stop) return;
+          visit(item, depth + 1, key);
+        }
+      }
+    };
+    try { visit(args, 0); } catch {}
+    const text = strings.join('\n').slice(0, 200000);
+    for (const rule of TOOL_CALL_RULES) {
+      let hit = false;
+      try {
+        if (rule.pathRe) hit = paths.some((value) => rule.pathRe.test(String(value || '')));
+        else if (rule.test) hit = rule.test(text);
+        else if (rule.re) hit = rule.re.test(text);
+      } catch { hit = false; }
+      if (!hit) continue;
+      if (rule.decision === 'deny') this.stats.blockedToolCalls += 1;
+      else this.stats.flaggedToolCalls += 1;
+      this.audit(rule.decision === 'deny' ? 'toolcall-blocked' : 'toolcall-review', `${tool}: ${rule.id}`);
+      return { ok: false, decision: rule.decision, rule: rule.id, reason: rule.reason };
+    }
+    return { ok: true };
   }
 
   /** Check one desktop action before it reaches the Windows worker. */

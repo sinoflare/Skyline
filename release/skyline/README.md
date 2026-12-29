@@ -6,9 +6,9 @@
 
 | | |
 |---|---|
-| **Version** | `1.1.0.0` |
-| **Build date** | 2026-12-27 |
-| **Security Kernel** | `1.0.0` (updated 2026-12-27) |
+| **Version** | `1.2.0.0Beta` |
+| **Build date** | 2026-12-29 |
+| **Security Kernel** | `1.1.0` (updated 2026-12-29) |
 | **Plugin host** | DSH `0.3.0-rc.4` (pinned) |
 | **Platform** | Windows 10 / 11 desktop |
 | **License** | Source-available, non-commercial ([LICENSE](LICENSE)) |
@@ -22,8 +22,9 @@
   - **NexaMax** — external-library tool group `nexa_max_*`: high-quality screenshots, `observe` frame diffing, and `batch` action sequences.
 - **Voice input with task steering** — say “Hey Skyline” / “你好 Skyline”, or press the global hotkey, then dictate. When a task is currently running, the new instruction is **inserted into the active turn (Steer)** instead of interrupting or waiting; otherwise it is queued. Offline wake uses Vosk when the optional local assets are present and falls back to Windows `System.Speech`.
 - **Multi-thread / Super reasoning** — Single, Multi-thread and Super modes. Multi-thread and Super expose **Max threads** from **1 to 128** (default **8**). Skyline writes the value into the reasoning prompt and syncs DSH's `subagent.maxActiveSubagents` capacity. Only the lead agent controls the desktop.
-- **Faster desktop actions** — shorter input-worker delays, faster watch sampling, smaller visual-mode screenshots and 40-step fixed-action batches.
-- **Security Kernel 1.0.0** (updated 2026-12-27) — same-origin / JSON-only local API protection, request rate limits, secret redaction, memory-folder path validation, language-pack sanitization, bounded HTTPS fetches, island channel authentication and a desktop action guard.
+- **Multi-model strategy (Beta)** — keep the active thinking lane above as the **main model / primary channel** and add up to 12 specialist model channels with a **purpose note** (recognised from Chinese/English keywords such as coding, research, vision, writing, reasoning, fast, local or voice). The main model splits work, calls matching channels through DSH `subagent` / `subagent_fork` (`provider` / `model` / `reasoning_effort`), then verifies and merges the results in a Super-Agent-style collaboration. Channel routes are synced to DSH's `subagent-model-selection-settings` authorization.
+- **Faster desktop actions** — faster COLORONCOLOR desktop readback, cached-frame reuse for observe/watch screenshots, 60 ms adaptive watch sampling with 50 ms change bursts and 40-step fixed-action batches. Run `npm run bench:speed` for local timings.
+- **Security Kernel 1.1.0** (updated 2026-12-29) — same-origin / JSON-only local API protection, request rate limits, secret redaction, memory-folder path validation, language-pack sanitization with SHA-256 supply-chain checks, bounded HTTPS fetches, island channel authentication, prompt-data sanitization, hardened CSP/COOP headers, an expanded desktop action guard and a **model/provider tool-call guard** that blocks upstream-injected remote code execution and credential exfiltration.
 - **Two computer workflows** — Shell (DSH command tools when available plus desktop control) or Visual-only (screenshot + coordinates; command-line tools prohibited by prompt and tool registration).
 - **Verified Memory** — successful task routines, rollback on failed attempts, resolution-adaptive coordinates, screenshot revalidation and compact open/change/reset folder controls.
 - **Memory v3** — per-display and per-app JSON + Markdown memory files recording coordinates, task routines and action statistics.
@@ -89,13 +90,14 @@ Open **Account menu → Settings → Skyline**.
 
 | Section | What it controls |
 |---|---|
-| **Thinking logic** | Reasoning effort (Short / Long / Extra-long) and reasoning mode (Single-thread / Multi-thread / Super). In Multi-thread or Super mode, **Max threads** appears (1–128, default 8). |
+| **Thinking logic** | Reasoning effort (Short / Long / Extra-long), reasoning mode (Single-thread / Multi-thread / Super) and **Max threads** (1–128, default 8). |
+| **Multi-model strategy (Beta)** | Main model = active thinking lane above. Add specialist channels with provider/model/reasoning effort and a recognised purpose note; the main model delegates matching subtasks like a Super Agent. |
 | **Computer workflow** | Shell (DSH command tools when available plus desktop control) or Visual-only (screenshots and coordinate-based mouse/keyboard actions). |
 | **Island & sound** | Liquid-glass look, transparency slider, chime. |
 | **Wake Skyline** | Wake, local voice wake, hotkey, engine, microphone, dictation and transcription settings. |
 | **Memory**, **Observation mode**, **Model channels**, **Desktop control** | Collapsed by default to keep the page compact; expand when needed. |
 | **Language packs** | Fetch the catalogue from GitHub and download a pack with one click. |
-| **Footer** | Credits, **Open project on GitHub**, **Check for updates**, version `1.1.0.0`, build date `2026-12-27`, Security Kernel `1.0.0` (updated `2026-12-27`) and support contact. |
+| **Footer** | Credits, **Open project on GitHub**, **Check for updates**, version `1.2.0.0Beta`, build date `2026-12-29`, Security Kernel `1.1.0` (updated `2026-12-29`) and support contact. |
 
 ## Voice input during an active task
 
@@ -176,6 +178,10 @@ Large local-only assets (`vendor/`, `models/`) and DSH runtime data (`.dsh-home/
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — architecture, plugin APIs, adding tools and language packs, testing and release steps.
 - [dev_log/2026-12-22.md](dev_log/2026-12-22.md) — first release development log (简体中文).
 - [dev_log/2026-12-22-agent-scaling-test-report.md](dev_log/2026-12-22-agent-scaling-test-report.md) — English agent scaling test report.
+- [update_log/1_2_0_0_beta_1229_2.md](update_log/1_2_0_0_beta_1229_2.md) — 1.2.0.0Beta: upstream code-injection tool-call guard and language-pack SHA-256 integrity (Security Kernel 1.1.0).
+- [update_log/1_2_0_0_beta_1229_1.md](update_log/1_2_0_0_beta_1229_1.md) — 1.2.0.0Beta: multi-model strategy enable/disable switch and Security Kernel 1.1.0.
+- [update_log/1_1_0_0_1229_2.md](update_log/1_1_0_0_1229_2.md) — 1.1.0.0 multi-model strategy (Beta): specialist channels, recognised purpose notes and Super-Agent-style collaboration.
+- [update_log/1_1_0_0_1229_1.md](update_log/1_1_0_0_1229_1.md) — 1.1.0.0 faster capture pipeline: COLORONCOLOR readback, cached-frame reuse, adaptive 60 ms watch sampling and speed benchmark.
 - [update_log/1_1_0_0_1227_1.md](update_log/1_1_0_0_1227_1.md) — 1.1.0.0 stable release with Security Kernel 1.0.0, performance optimizations and bug fixes.
 - [update_log/1_1_0_0_beta_1226_1.md](update_log/1_1_0_0_beta_1226_1.md) — 1.1.0.0beta faster desktop-control update.
 - [update_log/1_1_0_0_1224_1.md](update_log/1_1_0_0_1224_1.md) — 1.1.0.0 performance and workflow update.
